@@ -1,0 +1,13 @@
+*.exe
+*.obj
+*.o
+*.ilk
+*.pdb
+*.log
+*.tmp
+build/
+out/
+Debug/
+Release/
+.vs/
+repo_for_git
