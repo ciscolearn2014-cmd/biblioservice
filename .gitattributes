@@ -1,0 +1,7 @@
+* text=auto
+*.hpp text
+*.cpp text
+*.h text
+*.sql text
+*.iss text
+*.md text

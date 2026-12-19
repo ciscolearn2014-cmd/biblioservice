@@ -1,0 +1,20 @@
+# Visual Studio / CMake
+.vs/
+build/
+out/
+x64/
+Debug/
+Release/
+*.user
+*.suo
+*.vcxproj.user
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.ipch
+CMakeUserPresets.json
+# інсталятор
+installer/Output/
+# тимчасові файли шлюзу MySQL
+bs_*.tmp
