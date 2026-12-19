@@ -1,0 +1,21 @@
+name: build
+
+on:
+  push:
+    branches: [ main, "release/**" ]
+    tags: [ "v*" ]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build
+      - name: Build (усі три випуски)
+        run: cmake --build build --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BiblioService-${{ github.ref_name }}
+          path: build/Release/*.exe
