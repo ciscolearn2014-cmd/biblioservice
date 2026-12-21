@@ -1,6 +1,7 @@
 #pragma once
 #include "version.h"
 #include "mysql_gateway.hpp"
+#include "credentials.hpp"
 #include <windows.h>
 #include <commctrl.h>
 #include <algorithm>
@@ -70,6 +71,8 @@ enum ControlId {
     IDC_BTN_READER_CARD  = 2114,
     IDC_BTN_RESERVATIONS = 2115,
     IDC_BTN_OVERDUE      = 2116,
+    IDC_BTN_CHANGE_PASSWORD = 2117,
+    IDC_BTN_RESET_PASSWORD  = 2118,
 
     IDM_EXIT             = 2201,
     IDM_FOCUS_SEARCH     = 2202,
@@ -149,12 +152,71 @@ struct RecordDialogPayload {
     std::wstring field3;
     std::wstring field4;
     std::wstring field5;
+    std::wstring password;   // пароль нового читача (лише при додаванні у розділі «Читачі»)
 };
 
 struct AuthResult {
     bool authenticated{false};
     std::wstring username;
     Role role{Role::Client};
+};
+
+// Облікові дані читачів. У випусках з MySQL — таблиця readers (спільна для всіх екземплярів програми),
+// у випуску 1.0.0 — пам'ять програми. Пароль адміністратора сюди не входить і не змінюється.
+class CredentialService {
+public:
+    enum class VerifyResult { Ok, WrongPassword, NoConnection };
+
+    void bindGateway(db::MySqlSyncGateway* gateway) noexcept { gateway_ = gateway; }
+    const std::wstring& lastError() const noexcept { return last_error_; }
+
+    VerifyResult verifyReader(const std::wstring& reader, const std::wstring& password) {
+        last_error_.clear();
+#if BIBLIO_FEATURE_MYSQL
+        if (gateway_) {
+            bool found = false;
+            std::wstring salt;
+            std::wstring hash;
+            if (!gateway_->fetchReaderCredential(reader, found, salt, hash)) {
+                last_error_ = gateway_->lastError();
+                return VerifyResult::NoConnection;
+            }
+            if (found) {
+                return auth::hashPassword(salt, password) == hash ? VerifyResult::Ok : VerifyResult::WrongPassword;
+            }
+        }
+#endif
+        return local_.verify(reader, password) ? VerifyResult::Ok : VerifyResult::WrongPassword;
+    }
+
+    // Встановлює пароль читача (перевіряє довжину). При помилці — false і lastError().
+    bool setReaderPassword(const std::wstring& reader, const std::wstring& password) {
+        last_error_.clear();
+        if (!auth::validatePassword(password, last_error_)) {
+            return false;
+        }
+#if BIBLIO_FEATURE_MYSQL
+        if (gateway_) {
+            const std::wstring salt = auth::makeSalt();
+            const db::CredResult res = gateway_->setReaderCredential(reader, salt, auth::hashPassword(salt, password));
+            if (res == db::CredResult::Ok) {
+                return true;
+            }
+            if (res == db::CredResult::Error) {
+                last_error_ = L"Не вдалося зберегти пароль у MySQL.\n\n" + gateway_->lastError();
+                return false;
+            }
+            // NoReader: читача немає в базі — пароль зберігається локально
+        }
+#endif
+        local_.set(reader, password);
+        return true;
+    }
+
+private:
+    db::MySqlSyncGateway* gateway_{nullptr};
+    auth::ReaderCredentials local_;
+    std::wstring last_error_;
 };
 
 
@@ -200,6 +262,7 @@ struct ReaderCardDialogState {
     std::wstring actor;
     bool is_staff{false};
     std::vector<CatalogEntry> catalog;
+    std::vector<size_t> catalog_view;   // індекси записів каталогу, що відповідають пошуку
     std::vector<ReaderCardItem> items;
     std::vector<DialogAuditEntry> log;
     bool modified{false};
@@ -214,6 +277,7 @@ enum ReaderCardCtrlId {
     IDC_RC_BTN_RETURN_I  = 3606,
     IDC_RC_LBL_SUMMARY   = 3607,
     IDC_RC_BTN_REFRESH   = 3608,
+    IDC_RC_EDIT_SEARCH   = 3609,
 
     IDC_RS_LIST          = 3621,
     IDC_RS_BTN_CONFIRM   = 3622,
@@ -410,6 +474,30 @@ inline void reloadAndRefreshReaderCard(HWND hDlg, ReaderCardDialogState* st) {
     refreshReaderCardList(hDlg, st);
 }
 
+// Каталог для бронювання фільтрується під час введення (за назвою або розділом).
+inline void rebuildCatalogCombo(HWND hDlg, ReaderCardDialogState* st) {
+    HWND hCombo = GetDlgItem(hDlg, IDC_RC_COMBO_BOOKS);
+    if (!hCombo || !st) {
+        return;
+    }
+    const std::wstring query = getControlTextW(hDlg, IDC_RC_EDIT_SEARCH);
+    SendMessageW(hCombo, CB_RESETCONTENT, 0, 0);
+    st->catalog_view.clear();
+    for (size_t i = 0; i < st->catalog.size(); ++i) {
+        const CatalogEntry& e = st->catalog[i];
+        if (!containsNoCaseW(e.title, query) && !containsNoCaseW(e.section, query)) {
+            continue;
+        }
+        const std::wstring line = e.title + L"  [" + e.section + L", вільно: " + std::to_wstring(e.available) + L"]";
+        SendMessageW(hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
+        st->catalog_view.push_back(i);
+    }
+    if (!st->catalog_view.empty()) {
+        SendMessageW(hCombo, CB_SETCURSEL, 0, 0);
+    }
+    EnableWindow(GetDlgItem(hDlg, IDC_RC_BTN_RESERVE), st->catalog_view.empty() ? FALSE : TRUE);
+}
+
 inline INT_PTR CALLBACK ReaderCardDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* st = reinterpret_cast<ReaderCardDialogState*>(GetWindowLongPtrW(hDlg, GWLP_USERDATA));
     switch (msg) {
@@ -428,25 +516,23 @@ inline INT_PTR CALLBACK ReaderCardDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LP
 
             if (!st->is_staff) {
                 HINSTANCE hInst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hDlg, GWLP_HINSTANCE));
-                HWND hCombo = CreateWindowExW(0, L"COMBOBOX", L"",
+                HWND hSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+                    14, 232, 440, 24, hDlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_RC_EDIT_SEARCH)), hInst, nullptr);
+                SendMessageW(hSearch, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Пошук книги чи диска за назвою…"));
+                CreateWindowExW(0, L"COMBOBOX", L"",
                     WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                    14, 234, 440, 220, hDlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_RC_COMBO_BOOKS)), hInst, nullptr);
-                for (const auto& e : st->catalog) {
-                    const std::wstring line = e.title + L"  [" + e.section + L", вільно: " + std::to_wstring(e.available) + L"]";
-                    SendMessageW(hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
-                }
-                if (!st->catalog.empty()) {
-                    SendMessageW(hCombo, CB_SETCURSEL, 0, 0);
-                }
-                makeDlgButton(hDlg, IDC_RC_BTN_RESERVE, L"Зарезервувати", 462, 233, 112, 26);
-                makeDlgButton(hDlg, IDC_RC_BTN_CANCEL_R, L"Скасувати бронь", 14, 268, 140, 26);
+                    14, 262, 440, 220, hDlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_RC_COMBO_BOOKS)), hInst, nullptr);
+                makeDlgButton(hDlg, IDC_RC_BTN_RESERVE, L"Зарезервувати", 462, 261, 112, 26);
+                makeDlgButton(hDlg, IDC_RC_BTN_CANCEL_R, L"Скасувати бронь", 14, 298, 140, 26);
+                rebuildCatalogCombo(hDlg, st);
             } else {
                 makeDlgButton(hDlg, IDC_RC_BTN_CONFIRM_L, L"Підтвердити видачу", 14, 234, 160, 28);
                 makeDlgButton(hDlg, IDC_RC_BTN_RETURN_I, L"Прийняти повернення", 182, 234, 170, 28);
                 makeDlgButton(hDlg, IDC_RC_BTN_CANCEL_R, L"Відхилити заявку", 360, 234, 150, 28);
             }
-            makeDlgButton(hDlg, IDC_RC_BTN_REFRESH, L"Оновити", st->is_staff ? 14 : 162, st->is_staff ? 270 : 268, 100, 26);
-            makeDlgButton(hDlg, IDOK, L"Закрити", 474, 268, 100, 26, true);
+            makeDlgButton(hDlg, IDC_RC_BTN_REFRESH, L"Оновити", st->is_staff ? 14 : 162, st->is_staff ? 270 : 298, 100, 26);
+            makeDlgButton(hDlg, IDOK, L"Закрити", 474, st->is_staff ? 268 : 298, 100, 26, true);
 
             applyUiFont(hDlg);
             reloadAndRefreshReaderCard(hDlg, st);
@@ -484,16 +570,21 @@ inline INT_PTR CALLBACK ReaderCardDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LP
                 return TRUE;
             }
 
+            if (id == IDC_RC_EDIT_SEARCH && HIWORD(wParam) == EN_CHANGE) {
+                rebuildCatalogCombo(hDlg, st);
+                return TRUE;
+            }
+
             HWND hList = GetDlgItem(hDlg, IDC_RC_LIST_ITEMS);
             const int sel = hList ? ListView_GetNextItem(hList, -1, LVNI_SELECTED) : -1;
             const bool has_sel = sel >= 0 && sel < static_cast<int>(st->items.size());
 
             if (id == IDC_RC_BTN_RESERVE) {
                 const int cs = static_cast<int>(SendDlgItemMessageW(hDlg, IDC_RC_COMBO_BOOKS, CB_GETCURSEL, 0, 0));
-                if (cs < 0 || cs >= static_cast<int>(st->catalog.size())) {
+                if (cs < 0 || cs >= static_cast<int>(st->catalog_view.size())) {
                     return TRUE;
                 }
-                const CatalogEntry entry = st->catalog[static_cast<size_t>(cs)];
+                const CatalogEntry entry = st->catalog[st->catalog_view[static_cast<size_t>(cs)]];
                 const auto out = st->gateway->reserveItem(st->reader_name, entry.section, entry.title);
                 if (out.result == db::LoanOpResult::Ok) {
                     st->log.push_back({ L"Бронювання (" + entry.section + L"): " + entry.title + L" <- " + st->reader_name, L"Зарезервовано" });
@@ -578,7 +669,7 @@ inline bool showReaderCardDialog(
     out_state.items.clear();
     out_state.log.clear();
     out_state.modified = false;
-    runModalDialog(hParent, 395, 190, ReaderCardDlgProc, reinterpret_cast<LPARAM>(&out_state));
+    runModalDialog(hParent, 395, is_staff ? 190 : 214, ReaderCardDlgProc, reinterpret_cast<LPARAM>(&out_state));
     return out_state.modified;
 }
 
@@ -1000,20 +1091,11 @@ inline double calculateServiceFee(int kind_index, int quantity) noexcept {
     return qty * kCopyPricePerPageUah;
 }
 
+// Перевірка облікового запису адміністратора. Читачі перевіряються через CredentialService.
 inline bool authenticateCredentials(const std::wstring& login, const std::wstring& password, Role& out_role) noexcept {
-    if (login == L"адмін") {
-        if (password == L"12345678") {
-            out_role = Role::Administrator;
-            return true;
-        }
-        return false;
-    }
-    if (!login.empty()) {
-        if (password.empty()) {
-            out_role = Role::Client;
-            return true;
-        }
-        return false;
+    if (login == L"адмін" && password == L"12345678") {
+        out_role = Role::Administrator;
+        return true;
     }
     return false;
 }
@@ -1325,6 +1407,7 @@ enum InputDlgId {
     IDC_INP_F4       = 3105,
     IDC_INP_F5       = 3106,
     IDC_INP_SUM_LBL  = 3107,
+    IDC_INP_PASS     = 3108,
     IDC_INP_OK       = IDOK,
     IDC_INP_CANCEL   = IDCANCEL,
 
@@ -1341,11 +1424,15 @@ enum InputDlgId {
 
     IDC_LOAN_READER  = 3401,
     IDC_LOAN_DAYS    = 3402,
-    IDC_LOAN_DUE_LBL = 3403
+    IDC_LOAN_DUE_LBL = 3403,
 
+    IDC_PW_OLD       = 3801,
+    IDC_PW_NEW       = 3802,
+    IDC_PW_CONFIRM   = 3803
 };
 
 struct InputDlgState {
+    bool ask_password{false};
     std::wstring title_caption;
     std::wstring tab_name;
     std::wstring lbl_f1;
@@ -1363,6 +1450,7 @@ struct AuthDlgState {
     std::vector<std::wstring> login_choices;
     std::wstring initial_login;
     AuthResult* out{nullptr};
+    CredentialService* creds{nullptr};
 };
 
 struct MySqlCfgDlgState {
@@ -1485,6 +1573,16 @@ inline INT_PTR CALLBACK RecordInputDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
                 y += 32;
             }
 
+            if (st->ask_password) {
+                CreateWindowExW(0, L"STATIC", L"Пароль читача:", WS_CHILD | WS_VISIBLE,
+                    14, y + 3, 140, 20, hDlg, nullptr, hInst, nullptr);
+                HWND hPass = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP,
+                    160, y, 285, 24, hDlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_INP_PASS)), hInst, nullptr);
+                SendMessageW(hPass, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"порожньо — початковий пароль 1234"));
+                y += 32;
+            }
+
             if (st->is_service) {
                 CreateWindowExW(0, L"STATIC", L"До сплати: 2.50 грн",
                     WS_CHILD | WS_VISIBLE, 14, y + 4, 210, 20,
@@ -1540,7 +1638,23 @@ inline INT_PTR CALLBACK RecordInputDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
                     }
                 }
 
+                std::wstring new_password;
+                if (st->ask_password) {
+                    new_password = getEditTextW(hDlg, IDC_INP_PASS);
+                    if (new_password.empty()) {
+                        new_password = auth::kDefaultReaderPassword;
+                    } else {
+                        std::wstring pw_err;
+                        if (!auth::validatePassword(new_password, pw_err)) {
+                            MessageBoxW(hDlg, pw_err.c_str(), L"Пароль читача", MB_OK | MB_ICONWARNING);
+                            SetFocus(GetDlgItem(hDlg, IDC_INP_PASS));
+                            return TRUE;
+                        }
+                    }
+                }
+
                 st->out->saved = true;
+                st->out->password = new_password;
                 st->out->field1 = f1;
                 st->out->field2 = getEditTextW(hDlg, IDC_INP_F2);
                 st->out->field3 = getEditTextW(hDlg, IDC_INP_F3);
@@ -1599,7 +1713,7 @@ inline INT_PTR CALLBACK AuthInputDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPA
                 115, 48, 265, 24, hDlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_AUTH_PASS)), hInst, nullptr);
 
             CreateWindowExW(0, L"STATIC",
-                L"«адмін» — пароль 12345678; читачі зі списку — вхід без пароля",
+                L"«адмін» — пароль 12345678; читачі — особистий пароль (початковий 1234)",
                 WS_CHILD | WS_VISIBLE,
                 14, 82, 366, 30, hDlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_AUTH_HINT)), hInst, nullptr);
 
@@ -1622,24 +1736,137 @@ inline INT_PTR CALLBACK AuthInputDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPA
                 const std::wstring login = getEditTextW(hDlg, IDC_AUTH_LOGIN);
                 const std::wstring pass  = getEditTextW(hDlg, IDC_AUTH_PASS);
                 Role resolved_role = Role::Client;
-                if (authenticateCredentials(login, pass, resolved_role)) {
+                bool ok = false;
+                std::wstring fail_msg;
+                if (login == L"адмін") {
+                    ok = authenticateCredentials(login, pass, resolved_role);
+                    if (!ok) {
+                        fail_msg = L"Невірний пароль адміністратора.";
+                    }
+                } else if (!login.empty()) {
+                    if (st->creds) {
+                        switch (st->creds->verifyReader(login, pass)) {
+                            case CredentialService::VerifyResult::Ok:
+                                ok = true;
+                                resolved_role = Role::Client;
+                                break;
+                            case CredentialService::VerifyResult::NoConnection:
+                                fail_msg = L"Немає зв'язку з MySQL, тому пароль читача перевірити неможливо.\n\n" +
+                                    st->creds->lastError() +
+                                    L"\n\nУвійдіть як «адмін» і перевірте Файл → Налаштування MySQL.";
+                                break;
+                            default:
+                                fail_msg = L"Невірний пароль.\nПочатковий пароль читача — 1234; змінити його можна після входу (Файл → Змінити пароль).";
+                                break;
+                        }
+                    } else {
+                        ok = (pass == auth::kDefaultReaderPassword);
+                        if (!ok) {
+                            fail_msg = L"Невірний пароль.";
+                        }
+                    }
+                } else {
+                    fail_msg = L"Оберіть користувача.";
+                }
+
+                if (ok) {
                     st->out->authenticated = true;
                     st->out->username = login;
                     st->out->role = resolved_role;
                     EndDialog(hDlg, IDOK);
                 } else {
-                    MessageBoxW(
-                        hDlg,
-                        L"Невірний логін або пароль.\nДля «адмін» потрібен пароль 12345678, для читача — порожній пароль.",
-                        L"Помилка входу",
-                        MB_OK | MB_ICONERROR
-                    );
+                    MessageBoxW(hDlg, fail_msg.c_str(), L"Помилка входу", MB_OK | MB_ICONERROR);
                     SetFocus(GetDlgItem(hDlg, IDC_AUTH_PASS));
                 }
                 return TRUE;
             }
             if (id == IDC_INP_CANCEL) {
                 st->out->authenticated = false;
+                EndDialog(hDlg, IDCANCEL);
+                return TRUE;
+            }
+            break;
+        }
+    }
+    return FALSE;
+}
+
+struct PasswordDlgState {
+    std::wstring caption;
+    std::wstring info;
+    bool ask_old{false};
+    std::wstring default_new;
+    std::wstring old_pw;
+    std::wstring new_pw;
+    bool accepted{false};
+};
+
+inline INT_PTR CALLBACK PasswordDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<PasswordDlgState*>(GetWindowLongPtrW(hDlg, GWLP_USERDATA));
+    switch (msg) {
+        case WM_INITDIALOG: {
+            st = reinterpret_cast<PasswordDlgState*>(lParam);
+            SetWindowLongPtrW(hDlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+            SetWindowTextW(hDlg, st->caption.c_str());
+            HINSTANCE hInst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hDlg, GWLP_HINSTANCE));
+
+            CreateWindowExW(0, L"STATIC", st->info.c_str(), WS_CHILD | WS_VISIBLE,
+                14, 10, 370, 36, hDlg, nullptr, hInst, nullptr);
+            int y = 50;
+            auto row = [&](const wchar_t* label, int ctrl_id, const std::wstring& text) {
+                CreateWindowExW(0, L"STATIC", label, WS_CHILD | WS_VISIBLE, 14, y + 3, 135, 20, hDlg, nullptr, hInst, nullptr);
+                CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", text.c_str(),
+                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP,
+                    155, y, 230, 24, hDlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ctrl_id)), hInst, nullptr);
+                y += 32;
+            };
+            if (st->ask_old) {
+                row(L"Поточний пароль:", IDC_PW_OLD, L"");
+            }
+            row(L"Новий пароль:", IDC_PW_NEW, st->default_new);
+            row(L"Підтвердження:", IDC_PW_CONFIRM, st->default_new);
+
+            CreateWindowExW(0, L"BUTTON", L"Зберегти", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                185, y + 6, 95, 28, hDlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hInst, nullptr);
+            CreateWindowExW(0, L"BUTTON", L"Скасувати", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                290, y + 6, 95, 28, hDlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hInst, nullptr);
+
+            applyUiFont(hDlg);
+            SetFocus(GetDlgItem(hDlg, st->ask_old ? IDC_PW_OLD : IDC_PW_NEW));
+            return FALSE;
+        }
+        case WM_COMMAND: {
+            if (!st) {
+                break;
+            }
+            const int id = LOWORD(wParam);
+            if (id == IDOK) {
+                const std::wstring old_pw = st->ask_old ? getControlTextW(hDlg, IDC_PW_OLD) : L"";
+                const std::wstring new_pw = getControlTextW(hDlg, IDC_PW_NEW);
+                const std::wstring confirm = getControlTextW(hDlg, IDC_PW_CONFIRM);
+                if (st->ask_old && old_pw.empty()) {
+                    MessageBoxW(hDlg, L"Введіть поточний пароль.", L"Пароль", MB_OK | MB_ICONWARNING);
+                    SetFocus(GetDlgItem(hDlg, IDC_PW_OLD));
+                    return TRUE;
+                }
+                std::wstring err;
+                if (!auth::validatePassword(new_pw, err)) {
+                    MessageBoxW(hDlg, err.c_str(), L"Пароль", MB_OK | MB_ICONWARNING);
+                    SetFocus(GetDlgItem(hDlg, IDC_PW_NEW));
+                    return TRUE;
+                }
+                if (new_pw != confirm) {
+                    MessageBoxW(hDlg, L"Новий пароль і підтвердження не збігаються.", L"Пароль", MB_OK | MB_ICONWARNING);
+                    SetFocus(GetDlgItem(hDlg, IDC_PW_CONFIRM));
+                    return TRUE;
+                }
+                st->old_pw = old_pw;
+                st->new_pw = new_pw;
+                st->accepted = true;
+                EndDialog(hDlg, IDOK);
+                return TRUE;
+            }
+            if (id == IDCANCEL) {
                 EndDialog(hDlg, IDCANCEL);
                 return TRUE;
             }
@@ -1862,11 +2089,13 @@ inline bool showLoginDialog(
     HWND hParent,
     AuthResult& out_auth,
     const std::vector<std::wstring>& login_choices = { L"адмін", L"Коваленко Олена Сергіївна", L"Мельник Ігор Володимирович", L"Ткаченко Марія Петрівна" },
-    const std::wstring& default_login = L""
+    const std::wstring& default_login = L"",
+    CredentialService* creds = nullptr
 ) {
     out_auth.authenticated = false;
 
     detail::AuthDlgState state{};
+    state.creds = creds;
     state.login_choices = login_choices;
     state.initial_login = default_login;
     state.out = &out_auth;
@@ -1888,6 +2117,38 @@ inline bool showLoginDialog(
         reinterpret_cast<LPARAM>(&state)
     );
     return (res == IDOK && out_auth.authenticated);
+}
+
+// Діалог пароля: зміна (ask_old = true) або встановлення нового (скидання адміністратором).
+inline bool showPasswordDialog(
+    HWND hParent,
+    const std::wstring& caption,
+    const std::wstring& info,
+    bool ask_old,
+    const std::wstring& default_new,
+    std::wstring& out_old,
+    std::wstring& out_new
+) {
+    detail::PasswordDlgState state{};
+    state.caption = caption;
+    state.info = info;
+    state.ask_old = ask_old;
+    state.default_new = default_new;
+
+    alignas(4) unsigned char tmpl_buf[sizeof(DLGTEMPLATE) + 16]{};
+    auto* dt = reinterpret_cast<DLGTEMPLATE*>(tmpl_buf);
+    dt->style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    dt->cdit = 0;
+    dt->cx = 266;
+    dt->cy = ask_old ? 118 : 102;
+
+    DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dt, hParent, detail::PasswordDlgProc, reinterpret_cast<LPARAM>(&state));
+    if (!state.accepted) {
+        return false;
+    }
+    out_old = state.old_pw;
+    out_new = state.new_pw;
+    return true;
 }
 
 inline bool showMySqlConfigDialog(HWND hParent, db::MySqlConfig& io_cfg) {
@@ -1949,6 +2210,8 @@ inline void showAboutForm(HWND hParent, ReleaseVersion ver = ReleaseVersion::V2_
     msg += L"\nІнформаційна система обліку та сервісів бібліотеки\n\n";
     msg += L"Версія застосунку: ";
     msg += APP_VERSION_STR;
+    msg += L", ревізія ";
+    msg += APP_REVISION_STR;
     msg += L"\nАктивний набір розділів: v";
     msg += versionToLabel(ver);
     msg += L"\nСКБД: ";
@@ -2000,7 +2263,7 @@ inline std::vector<HelpTopic> buildHelpTopics() {
 
     t.push_back({ L"Початок роботи",
         L"ІС «БібліоСервіс» — облік книг і носіїв, читачів, видачі, постачальників, заходів та платних послуг бібліотеки.\n\n"
-        L"1. Під час запуску оберіть користувача зі списку. Для «адмін» потрібен пароль, для читачів пароль не потрібен.\n"
+        L"1. Під час запуску оберіть користувача зі списку. Для «адмін» і для кожного читача потрібен пароль (початковий пароль читача — 1234, змінити його можна в меню Файл → Змінити пароль).\n"
         L"2. Вгорі — вкладки розділів. Під ними — кнопки дій, нижче — пошук і фільтр.\n"
         L"3. Під таблицею показано опис поточного розділу.\n"
         L"4. У рядку стану внизу: версія, стан MySQL, поточний користувач і роль, кількість записів у розділі.\n"
@@ -2091,6 +2354,15 @@ inline std::vector<HelpTopic> buildHelpTopics() {
         L"  Ctrl+L    — змінити користувача\n"
         L"  Alt       — меню (підкреслені літери)\n"
         L"  Esc       — закрити довідку та діалоги" });
+
+    t.push_back({ L"Облікові записи та паролі",
+        L"Адміністратор: логін «адмін». Його пароль задано при встановленні й змінити його з програми не можна.\n\n"
+        L"Читачі: кожен має особистий пароль. Для всіх читачів, що вже були в системі, початковий пароль — 1234.\n\n"
+        L"Новий читач: адміністратор вводить пароль у формі додавання читача (розділ «Читачі» → «+ Додати»). Якщо залишити поле порожнім, буде встановлено 1234.\n\n"
+        L"Зміна пароля (читач): Файл → Змінити пароль. Потрібно ввести поточний пароль, новий (щонайменше 4 символи) та підтвердження. Це доступно в усіх випусках програми.\n\n"
+        L"Забули пароль: адміністратор виділяє читача в розділі «Читачі» і обирає Записи → Скинути пароль читача — програма запропонує 1234, його можна замінити.\n\n"
+        L"Де зберігаються: у випусках 2.x — у базі MySQL у вигляді солоного хеша SHA-256 (самі паролі не зберігаються й не потрапляють у журнал); у випуску 1.0.0 — у пам'яті програми до її закриття.\n"
+        L"У випусках 2.x для входу читача потрібне з'єднання з MySQL. Параметри підключення зберігаються між запусками (пароль бази — у зашифрованому вигляді), тому вхід читача працює одразу після запуску." });
 
     t.push_back({ L"Часті питання",
         L"Кнопка або пункт меню неактивні.\n"
@@ -2292,6 +2564,7 @@ inline bool showRecordOrServiceDialog(
     }
     state.is_service = is_service;
     state.is_edit = is_edit;
+    state.ask_password = (!is_edit && section.tab_name == L"Читачі");
     state.out = &out_data;
     state.title_caption = is_service
         ? (is_edit ? L"Редагування платної послуги" : L"Оформлення платної послуги")
@@ -2304,7 +2577,7 @@ inline bool showRecordOrServiceDialog(
     dt->x = 0;
     dt->y = 0;
     dt->cx = 305;
-    dt->cy = is_service ? 148 : 132;
+    dt->cy = (is_service || state.ask_password) ? 148 : 132;
 
     const INT_PTR res = DialogBoxIndirectParamW(
         GetModuleHandleW(nullptr),
@@ -2333,6 +2606,8 @@ inline void applyRoleAccess(HWND hMain, Role role) {
         EnableMenuItem(hMenu, IDC_BTN_ADD, can_edit ? on : off);
         EnableMenuItem(hMenu, IDC_BTN_EDIT, can_edit ? on : off);
         EnableMenuItem(hMenu, IDC_BTN_DELETE, is_admin ? on : off);
+        EnableMenuItem(hMenu, IDC_BTN_RESET_PASSWORD, is_admin ? on : off);
+        EnableMenuItem(hMenu, IDC_BTN_CHANGE_PASSWORD, (role == Role::Client) ? on : off);
         EnableMenuItem(hMenu, IDC_BTN_ISSUE_LOAN, can_edit ? on : off);
         EnableMenuItem(hMenu, IDC_BTN_RETURN_LOAN, can_edit ? on : off);
         EnableMenuItem(hMenu, IDC_BTN_RESERVATIONS, can_edit ? on : off);
@@ -2626,6 +2901,7 @@ inline HMENU createMainMenu() {
 
     HMENU file = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, IDC_BTN_RELOGIN, L"Змінити &користувача…\tCtrl+L");
+    AppendMenuW(file, MF_STRING, IDC_BTN_CHANGE_PASSWORD, L"Змінити &пароль…");
     AppendMenuW(file, MF_STRING, IDC_BTN_ADMIN, L"&Адміністрування…");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
 #if BIBLIO_FEATURE_MYSQL
@@ -2640,6 +2916,7 @@ inline HMENU createMainMenu() {
     AppendMenuW(rec, MF_STRING, IDC_BTN_ADD, L"&Додати…\tCtrl+N");
     AppendMenuW(rec, MF_STRING, IDC_BTN_EDIT, L"&Змінити…\tCtrl+E");
     AppendMenuW(rec, MF_STRING, IDC_BTN_DELETE, L"Ви&далити");
+    AppendMenuW(rec, MF_STRING, IDC_BTN_RESET_PASSWORD, L"Скинути па&роль читача…");
     AppendMenuW(rec, MF_SEPARATOR, 0, nullptr);
 #if BIBLIO_FEATURE_LOANS
     AppendMenuW(rec, MF_STRING, IDC_BTN_ISSUE_LOAN, L"&Видати читачу…");
@@ -2803,6 +3080,7 @@ struct MainWindowContext {
     std::wstring current_user{L"адмін"};
     Role current_role{Role::Administrator};
     db::MySqlSyncGateway mysql_gateway{};
+    CredentialService credentials{};
     bool mysql_online{false};
     int modal_depth{0};   // > 0, поки відкрито модальний діалог: таймерна синхронізація не чіпає дані
 };
@@ -2949,6 +3227,10 @@ inline LRESULT CALLBACK MainFormProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
             created_ctx->active_visible_tab = 0;
             SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(created_ctx));
             ctx = created_ctx;
+#if BIBLIO_FEATURE_MYSQL
+            created_ctx->mysql_gateway.setConfig(db::loadMySqlConfig());   // налаштування підключення зберігаються між запусками
+            created_ctx->credentials.bindGateway(&created_ctx->mysql_gateway);
+#endif
 
             INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_BAR_CLASSES };
             InitCommonControlsEx(&icc);
@@ -3190,6 +3472,7 @@ inline LRESULT CALLBACK MainFormProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
                 db::MySqlConfig cfg = ctx->mysql_gateway.config();
                 if (showMySqlConfigDialog(hWnd, cfg)) {
                     ctx->mysql_gateway.setConfig(cfg);
+                    db::saveMySqlConfig(cfg);
                     KillTimer(hWnd, kTimerMySqlSyncId);
                     SetTimer(hWnd, kTimerMySqlSyncId, static_cast<UINT>(cfg.sync_interval_sec) * 1000, nullptr);
                     ctx->mysql_gateway.ensureSchema();
@@ -3209,7 +3492,7 @@ inline LRESULT CALLBACK MainFormProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
             if (id == IDC_BTN_RELOGIN) {
                 const auto choices = buildLoginChoices(ctx->sections);
                 AuthResult auth{};
-                if (showLoginDialog(hWnd, auth, choices, ctx->current_user) && auth.authenticated) {
+                if (showLoginDialog(hWnd, auth, choices, ctx->current_user, &ctx->credentials) && auth.authenticated) {
                     ctx->current_user = auth.username;
                     ctx->current_role = auth.role;
                     refreshMainView(hWnd, ctx);
@@ -3219,7 +3502,7 @@ inline LRESULT CALLBACK MainFormProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
             if (id == IDC_BTN_ADMIN) {
                 const auto choices = buildLoginChoices(ctx->sections);
                 AuthResult auth{};
-                if (showLoginDialog(hWnd, auth, choices, L"адмін") && auth.authenticated) {
+                if (showLoginDialog(hWnd, auth, choices, L"адмін", &ctx->credentials) && auth.authenticated) {
                     ctx->current_user = auth.username;
                     ctx->current_role = auth.role;
                     refreshMainView(hWnd, ctx);
@@ -3236,6 +3519,79 @@ inline LRESULT CALLBACK MainFormProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
                 }
                 return 0;
             }
+            if (id == IDC_BTN_CHANGE_PASSWORD) {
+                if (ctx->current_role != Role::Client) {
+                    MessageBoxW(hWnd, L"Змінити можна лише пароль читача. Пароль адміністратора змінити тут не можна.",
+                        L"Зміна пароля", MB_OK | MB_ICONINFORMATION);
+                    return 0;
+                }
+                const std::wstring reader = ctx->current_user;
+                std::wstring old_pw;
+                std::wstring new_pw;
+                bool accepted = false;
+                {
+                    ModalGuard guard(ctx);
+                    accepted = showPasswordDialog(hWnd, L"Зміна пароля", L"Читач: " + reader +
+                        L"\nНовий пароль — щонайменше 4 символи.", true, L"", old_pw, new_pw);
+                }
+                if (!accepted) {
+                    return 0;
+                }
+                const auto verified = ctx->credentials.verifyReader(reader, old_pw);
+                if (verified == CredentialService::VerifyResult::NoConnection) {
+                    MessageBoxW(hWnd, (L"Немає зв'язку з MySQL.\n\n" + ctx->credentials.lastError()).c_str(), L"Зміна пароля", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                if (verified != CredentialService::VerifyResult::Ok) {
+                    MessageBoxW(hWnd, L"Поточний пароль невірний.", L"Зміна пароля", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                if (!ctx->credentials.setReaderPassword(reader, new_pw)) {
+                    MessageBoxW(hWnd, ctx->credentials.lastError().c_str(), L"Зміна пароля", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+#if BIBLIO_FEATURE_AUDIT
+                appendAuditEvent(ctx, L"Зміна пароля читача: " + reader, L"OK");
+#endif
+                MessageBoxW(hWnd, L"Пароль змінено. Використовуйте його при наступному вході.", L"Зміна пароля", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+
+            if (id == IDC_BTN_RESET_PASSWORD) {
+                if (ctx->current_role != Role::Administrator) {
+                    MessageBoxW(hWnd, L"Скидання пароля читача доступне лише адміністратору.", L"Обмеження ролі", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                HWND hList = GetDlgItem(hWnd, IDC_LIST_RECORDS);
+                const int sel_row = findSelectedRowIndex(hList, *target_sec);
+                if (target_sec->tab_name != L"Читачі" || sel_row < 0 || sel_row >= static_cast<int>(target_sec->rows.size())) {
+                    MessageBoxW(hWnd, L"Відкрийте розділ «Читачі» та виділіть читача, якому треба задати новий пароль.",
+                        L"Скидання пароля", MB_OK | MB_ICONINFORMATION);
+                    return 0;
+                }
+                const std::wstring reader = target_sec->rows[static_cast<size_t>(sel_row)].field1;
+                std::wstring unused_old;
+                std::wstring new_pw;
+                bool accepted = false;
+                {
+                    ModalGuard guard(ctx);
+                    accepted = showPasswordDialog(hWnd, L"Новий пароль читача", L"Читач: " + reader +
+                        L"\nЗа замовчуванням пропонується початковий пароль 1234.", false, auth::kDefaultReaderPassword, unused_old, new_pw);
+                }
+                if (!accepted) {
+                    return 0;
+                }
+                if (!ctx->credentials.setReaderPassword(reader, new_pw)) {
+                    MessageBoxW(hWnd, ctx->credentials.lastError().c_str(), L"Скидання пароля", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+#if BIBLIO_FEATURE_AUDIT
+                appendAuditEvent(ctx, L"Скидання пароля читача: " + reader, L"OK");
+#endif
+                MessageBoxW(hWnd, (L"Новий пароль для «" + reader + L"» збережено.").c_str(), L"Скидання пароля", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+
             if (id == IDC_BTN_ISSUE_LOAN) {
                 if (ctx->current_role == Role::Client) {
                     MessageBoxW(hWnd, L"Видача книг та дисків виконується оператором / адміністратором.", L"Обмеження ролі", MB_OK | MB_ICONWARNING);
@@ -3491,6 +3847,15 @@ inline LRESULT CALLBACK MainFormProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
                         ctx->mysql_online = true;
                         if (target_sec->tab_name == L"Читачі") {
                             ctx->mysql_gateway.upsertReader(new_row.field1, new_row.field2, new_row.field3);
+                        }
+                    }
+
+                    if (id == IDC_BTN_ADD && target_sec->tab_name == L"Читачі" && !payload.password.empty()) {
+                        if (!ctx->credentials.setReaderPassword(new_row.field1, payload.password)) {
+                            MessageBoxW(hWnd,
+                                (L"Читача додано, але пароль не збережено:\n" + ctx->credentials.lastError() +
+                                 L"\n\nЗадайте пароль пізніше: Записи → Скинути пароль читача.").c_str(),
+                                L"Пароль читача", MB_OK | MB_ICONWARNING);
                         }
                     }
 

@@ -19,7 +19,8 @@
 
 ```
 src/            main.cpp, ui_forms.hpp, mysql_gateway.hpp, version.h
-sql/            schema_v8.sql, seed_demo_data.sql, server_extras.sql
+sql/            schema_v8.sql, seed_demo_data.sql, server_extras.sql, upgrade_passwords.sql
+tests/          credentials_tests.cpp
 installer/      BiblioService.iss (Inno Setup)
 .github/        збірка всіх випусків у GitHub Actions
 CMakeLists.txt  три цілі: BiblioService_1_0_0, _2_0_0, _2_0_1
@@ -47,6 +48,23 @@ cmake --build build --config Release
 2. Для демонстрації: `sql/seed_demo_data.sql` (містить кілька прострочених видач).
 3. Необов'язково: `sql/server_extras.sql` (тригер і функція розрахунку вартості).
 4. У програмі: Файл → Налаштування MySQL (потрібна роль адміністратора).
+
+## Облікові записи
+
+* **Адміністратор** — логін `адмін`, пароль задається при встановленні (з програми не змінюється).
+* **Читачі** — особисті паролі. Початковий пароль усіх наявних читачів — `1234`.
+  Новому читачеві пароль задає адміністратор у формі додавання; читач змінює його сам: Файл → Змінити пароль;
+  забутий пароль скидає адміністратор: Записи → Скинути пароль читача.
+* У випусках 2.x паролі лежать у таблиці `readers` (`password_salt`, `password_hash` — солоний SHA-256).
+  Колонки створюються автоматично (потрібне право `ALTER` у БД-користувача один раз) або скриптом `sql/upgrade_passwords.sql`.
+* Вхід читача у випусках 2.x потребує з'єднання з MySQL. Налаштування підключення зберігаються між запусками
+  у `%APPDATA%\BiblioService\settings.ini` (пароль БД шифрується через Windows DPAPI).
+* Гілки `release/*` і теги `v1.0.0`, `v2.0.0`, `v2.0.1` — історичні знімки; паролі входять у збірки з `main`
+  (тег `rev-2`) для будь-якого випуску: `-DBIBLIO_RELEASE=100|200|201`.
+
+## Тести
+
+`cmake --build build --config Release --target credentials_tests` і `ctest -C Release` (модуль паролів, чистий C++).
 
 ## Робота з git
 

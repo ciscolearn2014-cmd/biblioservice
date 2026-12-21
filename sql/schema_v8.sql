@@ -7,7 +7,9 @@ CREATE TABLE IF NOT EXISTS readers (
     ticket_no VARCHAR(40) NOT NULL DEFAULT '',
     reader_category VARCHAR(80) NOT NULL DEFAULT 'Читач',
     active_loans INT NOT NULL DEFAULT 0,
-    debt_uah DECIMAL(10,2) NOT NULL DEFAULT 0.00
+    debt_uah DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+    password_salt VARCHAR(32) NOT NULL DEFAULT '',   -- сіль пароля читача
+    password_hash VARCHAR(64) NOT NULL DEFAULT ''    -- SHA-256(сіль + ':' + пароль); порожньо = ще не задано (початковий пароль 1234 встановить програма або upgrade_passwords.sql)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 INSERT IGNORE INTO readers (id, full_name, ticket_no, reader_category, active_loans, debt_uah) VALUES

@@ -1,14 +1,35 @@
 #include "ui_forms.hpp"
 #include <windows.h>
+#include <algorithm>
+#include <vector>
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     using namespace biblioservice::forms;
 
     const auto initial_sections = buildTabSections();
-    const auto login_choices = buildLoginChoices(initial_sections);
+    auto login_choices = buildLoginChoices(initial_sections);
+
+    // Паролі читачів: у випусках 2.x перевіряються за базою MySQL (налаштування беруться з %APPDATA%),
+    // у випуску 1.0.0 — за локальним сховищем.
+    CredentialService credentials;
+#if BIBLIO_FEATURE_MYSQL
+    biblioservice::db::MySqlSyncGateway startup_gateway(biblioservice::db::loadMySqlConfig());
+    credentials.bindGateway(&startup_gateway);
+
+    // Читачі, додані на інших комп'ютерах, мають бути у списку входу
+    std::vector<biblioservice::db::RemoteReaderEntry> remote_readers;
+    if (startup_gateway.fetchReaders(remote_readers)) {
+        for (const auto& r : remote_readers) {
+            if (!r.full_name.empty() &&
+                std::find(login_choices.begin(), login_choices.end(), r.full_name) == login_choices.end()) {
+                login_choices.push_back(r.full_name);
+            }
+        }
+    }
+#endif
 
     AuthResult startup_auth{};
-    if (!showLoginDialog(nullptr, startup_auth, login_choices, L"")) {
+    if (!showLoginDialog(nullptr, startup_auth, login_choices, L"", &credentials)) {
         return 0;
     }
 

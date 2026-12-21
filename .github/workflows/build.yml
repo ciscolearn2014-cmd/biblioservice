@@ -15,6 +15,8 @@ jobs:
         run: cmake -S . -B build
       - name: Build (усі три випуски)
         run: cmake --build build --config Release
+      - name: Тести
+        run: ctest --test-dir build -C Release --output-on-failure
       - uses: actions/upload-artifact@v4
         with:
           name: BiblioService-${{ github.ref_name }}

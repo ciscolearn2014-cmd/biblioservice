@@ -43,6 +43,7 @@
 #define BIBLIO_FEATURE_HELP          (BIBLIO_RELEASE >= BIBLIO_RELEASE_2_0_1)  // вікно довідки (F1)
 
 #define APP_NAME_STR       L"ІС «БібліоСервіс»"
+#define APP_REVISION_STR   L"2"   // ревізія збірки: 2 — паролі читачів
 #define APP_VERSION_V1_STR L"1.0.0"
 #define APP_VERSION_V2_STR L"2.0.0"
 #define APP_AUTHORS_STR    L"[ПІБ авторів, навчальна група]"

@@ -1,10 +1,13 @@
 #pragma once
 #include <windows.h>
+#include <wincrypt.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
 #include <string>
 #include <vector>
+
+#pragma comment(lib, "crypt32.lib")
 
 namespace biblioservice::db {
 
@@ -17,6 +20,96 @@ struct MySqlConfig {
     std::wstring mysql_exe{L"mysql"};
     int sync_interval_sec{5};
 };
+
+// ---- Збереження налаштувань підключення між запусками ----
+// Файл %APPDATA%\BiblioService\settings.ini; пароль БД зберігається зашифрованим (Windows DPAPI,
+// доступний лише поточному користувачу Windows).
+inline std::wstring settingsFilePath() {
+    wchar_t base[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(L"APPDATA", base, MAX_PATH);
+    std::wstring dir = (n > 0 && n < MAX_PATH) ? std::wstring(base) + L"\\BiblioService" : std::wstring(L".");
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\settings.ini";
+}
+
+inline std::wstring protectToHex(const std::wstring& plain) {
+    if (plain.empty()) {
+        return L"";
+    }
+    DATA_BLOB in{ static_cast<DWORD>(plain.size() * sizeof(wchar_t)),
+                  reinterpret_cast<BYTE*>(const_cast<wchar_t*>(plain.data())) };
+    DATA_BLOB out{};
+    if (!CryptProtectData(&in, L"BiblioService", nullptr, nullptr, nullptr, 0, &out)) {
+        return L"";
+    }
+    static const wchar_t* digits = L"0123456789abcdef";
+    std::wstring hex;
+    for (DWORD i = 0; i < out.cbData; ++i) {
+        hex.push_back(digits[out.pbData[i] >> 4]);
+        hex.push_back(digits[out.pbData[i] & 0x0f]);
+    }
+    LocalFree(out.pbData);
+    return hex;
+}
+
+inline std::wstring unprotectFromHex(const std::wstring& hex) {
+    if (hex.empty() || hex.size() % 2 != 0) {
+        return L"";
+    }
+    std::vector<BYTE> bytes(hex.size() / 2);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        wchar_t pair[3] = { hex[i * 2], hex[i * 2 + 1], 0 };
+        wchar_t* end = nullptr;
+        const long v = wcstol(pair, &end, 16);
+        if (end == pair || *end != 0) {
+            return L"";
+        }
+        bytes[i] = static_cast<BYTE>(v);
+    }
+    DATA_BLOB in{ static_cast<DWORD>(bytes.size()), bytes.data() };
+    DATA_BLOB out{};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, 0, &out)) {
+        return L"";
+    }
+    std::wstring plain(reinterpret_cast<wchar_t*>(out.pbData), out.cbData / sizeof(wchar_t));
+    LocalFree(out.pbData);
+    return plain;
+}
+
+inline MySqlConfig loadMySqlConfig() {
+    MySqlConfig cfg;
+    const std::wstring path = settingsFilePath();
+    auto get = [&](const wchar_t* key, const std::wstring& def) {
+        wchar_t buf[1024]{};
+        GetPrivateProfileStringW(L"mysql", key, def.c_str(), buf, 1024, path.c_str());
+        return std::wstring(buf);
+    };
+    cfg.host = get(L"host", cfg.host);
+    cfg.port = get(L"port", cfg.port);
+    cfg.database = get(L"database", cfg.database);
+    cfg.db_user = get(L"user", cfg.db_user);
+    cfg.mysql_exe = get(L"mysql_exe", cfg.mysql_exe);
+    cfg.db_password = unprotectFromHex(get(L"password_dpapi", L""));
+    const int interval = static_cast<int>(GetPrivateProfileIntW(L"mysql", L"sync_interval_sec", cfg.sync_interval_sec, path.c_str()));
+    cfg.sync_interval_sec = (interval >= 1 && interval <= 3600) ? interval : 5;
+    return cfg;
+}
+
+inline bool saveMySqlConfig(const MySqlConfig& cfg) {
+    const std::wstring path = settingsFilePath();
+    bool ok = true;
+    auto put = [&](const wchar_t* key, const std::wstring& value) {
+        ok = (WritePrivateProfileStringW(L"mysql", key, value.c_str(), path.c_str()) != FALSE) && ok;
+    };
+    put(L"host", cfg.host);
+    put(L"port", cfg.port);
+    put(L"database", cfg.database);
+    put(L"user", cfg.db_user);
+    put(L"mysql_exe", cfg.mysql_exe);
+    put(L"password_dpapi", protectToHex(cfg.db_password));
+    put(L"sync_interval_sec", std::to_wstring(cfg.sync_interval_sec));
+    return ok;
+}
 
 struct RemoteRowRecord {
     int id{};
@@ -75,12 +168,18 @@ struct LoanOpOutcome {
     bool stock_updated{true};
 };
 
+enum class CredResult {
+    Ok,
+    NoReader,   // читача з таким ім'ям немає в таблиці readers
+    Error       // помилка виконання (текст — lastError())
+};
+
 class MySqlSyncGateway {
 public:
     explicit MySqlSyncGateway(const MySqlConfig& cfg = MySqlConfig{})
         : cfg_(cfg) {}
 
-    void setConfig(const MySqlConfig& cfg) { cfg_ = cfg; }
+    void setConfig(const MySqlConfig& cfg) { cfg_ = cfg; credentials_ready_ = false; }
     const MySqlConfig& config() const noexcept { return cfg_; }
     bool isAvailable() const noexcept { return connected_; }
     const std::wstring& lastError() const noexcept { return last_error_; }
@@ -406,6 +505,99 @@ public:
         return runOutcomeScript(sql, L"bs_cancel");
     }
 
+    // =====================================================================
+    //  Паролі читачів (таблиця readers: password_salt, password_hash)
+    //  Хеш = SHA-256(сіль + ":" + пароль). Перевірка виконується в програмі:
+    //  пароль не потрапляє ні в SQL-скрипти, ні в журнал.
+    // =====================================================================
+
+    // Створює колонки паролів, якщо їх ще немає, і задає початковий пароль 1234
+    // усім читачам, у яких пароля нема. Виконується один раз за сеанс підключення.
+    // Потрібне право ALTER (один раз); інакше колонки створює schema_v8.sql.
+    bool ensureReaderCredentialColumns() {
+        if (credentials_ready_) {
+            return true;
+        }
+        const std::wstring sql = LR"SQL(
+SET @has_salt = (SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'readers' AND COLUMN_NAME = 'password_salt');
+SET @ddl = IF(@has_salt = 0,
+  'ALTER TABLE readers ADD COLUMN password_salt VARCHAR(32) NOT NULL DEFAULT ''''', 'SELECT 1');
+PREPARE st FROM @ddl; EXECUTE st; DEALLOCATE PREPARE st;
+SET @has_hash = (SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'readers' AND COLUMN_NAME = 'password_hash');
+SET @ddl = IF(@has_hash = 0,
+  'ALTER TABLE readers ADD COLUMN password_hash VARCHAR(64) NOT NULL DEFAULT ''''', 'SELECT 1');
+PREPARE st FROM @ddl; EXECUTE st; DEALLOCATE PREPARE st;
+UPDATE readers SET password_salt = SUBSTRING(MD5(CONCAT(RAND(), id, full_name)), 1, 16) WHERE password_salt = '';
+UPDATE readers SET password_hash = SHA2(CONCAT(password_salt, ':', '1234'), 256) WHERE password_hash = '';
+)SQL";
+        std::wstring out;
+        if (!runScript(sql, L"bs_credcols", out)) {
+            return false;
+        }
+        credentials_ready_ = true;
+        return true;
+    }
+
+    // found=false — читача немає в базі (тоді діє локальне сховище програми).
+    bool fetchReaderCredential(const std::wstring& reader_name, bool& found, std::wstring& salt, std::wstring& hash) {
+        found = false;
+        salt.clear();
+        hash.clear();
+        if (!ensureReaderCredentialColumns()) {
+            return false;
+        }
+        const std::wstring sql =
+            L"SELECT 'CRED', password_salt, password_hash FROM readers WHERE full_name = '" +
+            escapeSqlLiteral(reader_name) + L"' LIMIT 1;\n";
+        std::wstring raw;
+        if (!runScript(sql, L"bs_credget", raw)) {
+            return false;
+        }
+        for (const auto& line : splitLines(raw)) {
+            if (line.rfind(L"CRED\t", 0) != 0) {
+                continue;
+            }
+            const auto c = splitTab(line);
+            if (c.size() >= 3) {
+                found = true;
+                salt = c[1];
+                hash = c[2];
+            }
+            break;
+        }
+        return true;
+    }
+
+    CredResult setReaderCredential(const std::wstring& reader_name, const std::wstring& salt, const std::wstring& hash) {
+        if (reader_name.empty() || salt.empty() || hash.empty()) {
+            return CredResult::Error;
+        }
+        if (!ensureReaderCredentialColumns()) {
+            return CredResult::Error;
+        }
+        const std::wstring n = escapeSqlLiteral(reader_name);
+        const std::wstring sql =
+            L"UPDATE readers SET password_salt = '" + escapeSqlLiteral(salt) + L"', password_hash = '" +
+            escapeSqlLiteral(hash) + L"' WHERE full_name = '" + n + L"';\n"
+            L"SELECT 'RESULT', IF(EXISTS(SELECT 1 FROM readers WHERE full_name = '" + n + L"'), 'OK', 'NO_READER');\n";
+        std::wstring raw;
+        if (!runScript(sql, L"bs_credset", raw)) {
+            return CredResult::Error;
+        }
+        for (const auto& line : splitLines(raw)) {
+            if (line.rfind(L"RESULT\tOK", 0) == 0) {
+                return CredResult::Ok;
+            }
+            if (line.rfind(L"RESULT\tNO_READER", 0) == 0) {
+                return CredResult::NoReader;
+            }
+        }
+        last_error_ = raw.empty() ? L"MySQL не повернув результат операції." : raw;
+        return CredResult::Error;
+    }
+
     // Усі позиції «на руках» разом із кількістю днів прострочення (контроль строків).
     bool fetchActiveLoans(std::vector<RemoteLoan>& out) {
         out.clear();
@@ -546,7 +738,9 @@ public:
             "    ticket_no VARCHAR(40) NOT NULL DEFAULT '',\n"
             "    reader_category VARCHAR(80) NOT NULL DEFAULT 'Читач',\n"
             "    active_loans INT NOT NULL DEFAULT 0,\n"
-            "    debt_uah DECIMAL(10,2) NOT NULL DEFAULT 0.00\n"
+            "    debt_uah DECIMAL(10,2) NOT NULL DEFAULT 0.00,\n"
+            "    password_salt VARCHAR(32) NOT NULL DEFAULT '',\n"
+            "    password_hash VARCHAR(64) NOT NULL DEFAULT ''\n"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;\n"
             "INSERT IGNORE INTO readers (id, full_name, ticket_no, reader_category, active_loans, debt_uah) VALUES\n"
             "  (1, 'Коваленко Олена Сергіївна', '№1042', 'Студент', 2, 0.00),\n"
@@ -588,6 +782,7 @@ public:
 
 private:
     MySqlConfig cfg_;
+    bool credentials_ready_{false};   // колонки паролів у readers перевірено / створено
     bool connected_{false};
     std::wstring last_error_;
 
